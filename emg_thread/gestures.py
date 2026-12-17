@@ -14,6 +14,21 @@ NAMES = {
 # the studio's "puppet" numbering (0..7), which the recordings and both model families use
 PUPPET = ["rest", "fist", "open", "index", "wrist_flex", "wrist_ext", "radial_dev", "ulnar_dev"]
 
+# Short names for log lines. The four wrist gestures are named by the direction the hand moves,
+# for a right hand held palm down: toward the little finger is right, toward the thumb is left,
+# bent back (wrist_ext) is up, bent in (wrist_flex) is down.
+SHORT = {"rest": "휴식", "fist": "주먹", "open": "펴기", "index": "검지",
+         "wrist_ext": "위", "wrist_flex": "아래", "radial_dev": "왼쪽", "ulnar_dev": "오른쪽"}
+_KEY_OF_NAME = {NAMES[k]: k for k in PUPPET}
+
+
+def short(gesture: str | None) -> str:
+    """The short name of a gesture, given its key or its full name (a recording names its
+    prompts in full)."""
+    key = _KEY_OF_NAME.get(gesture, gesture)
+    return SHORT.get(key) or name(key)
+
+
 _PALETTE = ["#868e96", "#4dabf7", "#ff922b", "#20c997", "#fcc419", "#f783ac", "#51cf66", "#9775fa",
             "#ff6b6b", "#3bc9db", "#e599f7", "#a9e34b"]
 _ORDER = PUPPET + ["scissors", "paper", "one", "two", "three", "four", "five", "rock"]

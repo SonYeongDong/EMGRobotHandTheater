@@ -15,10 +15,13 @@ sys.path.insert(0, str(ROOT))
 import numpy as np                                              # noqa: E402
 
 from common.settings import ACTIONS                             # noqa: E402
+from emg_thread import gestures                                 # noqa: E402
 from emg_thread.classifier import ACTION_IDS, HOME, EmgClassifier   # noqa: E402
 from emg_thread.emg_settings import EmgSettings, load_emg_settings  # noqa: E402
 from emg_thread.models import Decision, GestureModel, discover  # noqa: E402
+from emg_thread.monitor import Monitor                          # noqa: E402
 from emg_thread.sensor.link import Link                         # noqa: E402
+from emg_thread.sensor.replay import ReplaySource               # noqa: E402
 
 
 class Sure(GestureModel):
@@ -38,6 +41,16 @@ class Sure(GestureModel):
         p = np.full(3, (1 - self.prob) / 2)
         p[self.gestures.index(self.gesture)] = self.prob
         return [Decision(float(t[-1]), p) for _ in range(due)]
+
+
+class FakeReplay(ReplaySource):
+    finished = False
+
+    def __init__(self):
+        pass
+
+    def prompt(self):
+        return "ready", "새끼 쪽 꺾기", 0.4
 
 
 def wait_for(condition, seconds):
@@ -116,6 +129,57 @@ class EmgClassifierTest(unittest.TestCase):
         try:
             self.assertTrue(wait_for(lambda: len(run.sent) >= 3, 10), run.sent)
             self.assertTrue(set(run.sent) <= set(ACTIONS))
+        finally:
+            run.close()
+
+
+class MonitorTest(unittest.TestCase):
+    def test_the_log_tells_the_recognised_gesture_once_per_change(self):
+        with self.assertLogs("EMG", "INFO") as logs:
+            run = Run(Sure("fist"))
+            try:
+                self.assertTrue(wait_for(lambda: len(run.sent) >= 5, 8), run.sent)
+            finally:
+                run.close()
+        text = "\n".join(logs.output)
+        self.assertIn("신호 정상 · 데모", text)
+        self.assertEqual(text.count("인식: 주먹 (ID 6) 90%"), 1, text)
+
+    def test_a_line_every_interval_follows_the_signal_to_the_confirmed_gesture(self):
+        def lines():
+            return [m for m in logs.output if " | → " in m]
+
+        with self.assertLogs("EMG", "INFO") as logs:
+            run = Run(Sure("fist"))
+            monitor = Monitor(run.classifier, interval=0.5)
+            try:
+                self.assertTrue(wait_for(lambda: any("→ 주먹(6)" in m for m in lines()), 8), logs.output)
+                self.assertRegex(lines()[-1], r":.{8} \| 주먹 90% \S+ 5% \| → 주먹\(6\)$")
+                before = len(lines())
+                time.sleep(1.2)
+                self.assertIn(len(lines()) - before, (2, 3))         # not one for each of the 12 decisions
+                run.link.close()                                     # the armband is gone
+                self.assertTrue(wait_for(lambda: monitor.confirmed is None, 4))
+                before = len(lines())
+                time.sleep(0.8)
+                self.assertEqual(len(lines()), before)               # the classifier's own lines say why
+            finally:
+                run.close()
+
+    def test_a_replayed_recording_tells_the_gesture_it_asked_for(self):
+        run = Run(Sure("fist"))
+        monitor = Monitor(run.classifier)
+        try:
+            self.assertTrue(wait_for(lambda: monitor.confirmed == "fist", 8))
+            run.link._source = FakeReplay()
+            line = monitor.text(Decision(0.0, np.array([0.05, 0.9, 0.05])))
+            self.assertRegex(line, r"^.{8} \| 녹화 곧 오른쪽 \| 주먹 90% \S+ 5% \| → 주먹\(6\)$")
+            for scene, told in ((6, "로봇 6"), (-1, "로봇 -")):          # main.py: the scene the robot plays
+                monitor.playing = lambda: scene
+                self.assertTrue(monitor.text(Decision(0.0, np.array([0.05, 0.9, 0.05]))).endswith(" | " + told))
+            self.assertEqual([gestures.short(g) for g in gestures.PUPPET],       # short names, also from full ones
+                             ["휴식", "주먹", "펴기", "검지", "아래", "위", "왼쪽", "오른쪽"])
+            self.assertEqual((gestures.short("손목 젖히기"), gestures.short("낯선 이름")), ("위", "낯선 이름"))
         finally:
             run.close()
 

@@ -5,18 +5,24 @@ the model; for every decision the model returns (ten a second) it publishes the 
 gesture's action ID. It publishes -1 once when the signal can no longer be trusted (armband
 disconnected, stream stalled, wrong mode) and nothing more until the signal is good again, so
 the robot worker's own 3 s input watch also sees a dead classifier.
+
+What happens on the way is logged: the port it tries, why an open port gives no usable signal
+yet, when classification starts, and each newly recognised gesture. `on_health` and
+`on_decision` hand every health check and every decision to a watcher (emg_thread.monitor).
 """
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Callable
 
 import numpy as np
 
+from . import gestures
 from .decide.stabilizer import Stabilizer
-from .models import GestureModel
-from .sensor.health import HealthMonitor
+from .models import Decision, GestureModel
+from .sensor.health import Health, HealthMonitor
 from .sensor.link import Link
 from .sensor.protocol import LinkState
 from .sensor.sources import find_ch340
@@ -30,6 +36,7 @@ HOME = -1
 TICK_S = 0.02
 HEALTH_S = 0.2
 RETRY_S = 2.0
+_NUMBERS = re.compile(r"[\d.]+")                    # a reason that differs only in its numbers is the same reason
 
 
 class EmgClassifier:
@@ -51,6 +58,9 @@ class EmgClassifier:
         self._next_health = self._next_open = 0.0
         self._said_no_port = False
         self._said_error = ""
+        self._said_wait = ""
+        self.on_health: Callable[[Health, bool], None] | None = None           # (health, the signal is usable)
+        self.on_decision: Callable[[Decision, str | None], None] | None = None  # (decision, confirmed gesture)
 
     # ------------------------------------------------------------ the loop
     def run(self, stop) -> None:
@@ -84,12 +94,12 @@ class EmgClassifier:
             found = find_ch340()
             if not found:
                 if not self._said_no_port:
-                    log.warning("암밴드 수신기(CH340)를 찾지 못했습니다 · USB에 꽂으면 자동으로 연결합니다.")
+                    log.warning("수신기(CH340) 없음 · USB에 꽂으면 자동 연결")
                     self._said_no_port = True
                 return
             port = found[0]
         self._said_no_port = False
-        log.info("암밴드 연결 시도 · %s", port)
+        log.info("연결 시도 · %s", port)
         self.link.open_serial(port)
 
     def _check_health(self) -> None:
@@ -100,18 +110,24 @@ class EmgClassifier:
             self.link.close()                        # the next tick opens it again from the start
         error = self.link.error if self.link.state == LinkState.ERROR else ""
         if error and error != self._said_error:      # say why the input cannot be opened, once
-            log.warning("암밴드 입력을 열지 못했습니다 · %s · %d초마다 다시 시도합니다.", error, int(RETRY_S))
+            log.warning("열기 실패 · %s · %d초마다 재시도", error, int(RETRY_S))
         self._said_error = error or self._said_error
         ok = h.state == LinkState.CONNECTED.value and h.mode == "hex" and h.ok
+        why = "" if ok else "; ".join(i.text for i in h.issues if i.level == "error") or f"연결 상태 {h.state}"
+        reason = _NUMBERS.sub("#", why)
         if ok and not self._ok:
-            log.info("암밴드 신호 정상 · %s · 분류 시작", h.source)
+            log.info("신호 정상 · %s", h.source)
             self._gen = -1                           # start from the newest sample
         elif self._ok and not ok:
-            why = "; ".join(i.text for i in h.issues if i.level == "error") or f"연결 상태 {h.state}"
-            log.warning("암밴드 신호 이상 · %s · 준비 자세 요청", why)
+            log.warning("신호 이상 · %s · -1 전송", why)
             self.stabilizer.reset()
             self.publish(HOME)
+        elif not ok and h.state == LinkState.CONNECTED.value and reason != self._said_wait:
+            log.info("%s · %s", h.source, why)          # the port is open: say what it is waiting for, once
+        self._said_wait = reason
         self._ok = ok
+        if self.on_health is not None:
+            self.on_health(h, ok)
 
     # ------------------------------------------------------------ model
     def _classify(self) -> None:
@@ -130,6 +146,12 @@ class EmgClassifier:
             return
         for decision in self.model.feed(t, raw):
             top = int(np.argmax(decision.proba))
+            before = self.stabilizer.shown
             gesture = self.stabilizer.update(self.model.gestures[top], float(decision.proba[top]))
             if gesture is not None:                  # nothing is published until a gesture is confirmed
+                if gesture != before:
+                    log.info("인식: %s (ID %d) %.0f%%", gestures.short(gesture), ACTION_IDS[gesture],
+                             100 * float(decision.proba[top]))
                 self.publish(ACTION_IDS[gesture])
+            if self.on_decision is not None:
+                self.on_decision(decision, gesture)

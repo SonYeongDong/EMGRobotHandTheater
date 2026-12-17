@@ -1,4 +1,5 @@
 """Part 1 entry point. Keep test input and real predictions mutually exclusive."""
+from dataclasses import replace
 import logging
 from pathlib import Path
 import time
@@ -13,11 +14,21 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def run_emg_worker(stop):
-    """Part 1: read the armband, classify, and publish each new decision's action ID.
+    """Part 1: read the armband, classify, and publish each new decision's action ID. A line a
+    second tells the signal, the model's decision, the confirmed gesture and the scene the
+    robot hand is playing (monitor.py)."""
+    classifier = load_classifier(robot_hand_control.set_action)
+    from .monitor import Monitor
+    Monitor(classifier, playing=robot_hand_control.get_current_action)
+    classifier.run(stop)
+
+
+def load_classifier(publish, port=None, model=None):
+    """-> the EmgClassifier that will call `publish(action ID)`, its model loaded.
 
     The model libraries are imported here, so the cycle test (`run_cycle_worker`) runs without
     them. Settings come from the optional [emg] section of Setup.ini; the model is the file in
-    models/ whose name contains `model`.
+    models/ whose name contains `model`. `port` and `model` replace the settings' values.
     """
     try:
         from .classifier import EmgClassifier
@@ -27,6 +38,7 @@ def run_emg_worker(stop):
         log.error("EMG 분류에 필요한 패키지가 없습니다 (%s) · python -m pip install -r requirements.txt", exc)
         raise
     settings = load_emg_settings(ROOT / "Setup.ini")
+    settings = replace(settings, **{k: v for k, v in (("port", port), ("model", model)) if v})
     specs, problems = discover(str(ROOT / "models"))
     for problem in problems:
         log.warning("모델 종류를 불러오지 못함 · %s", problem)
@@ -35,9 +47,12 @@ def run_emg_worker(stop):
         names = ", ".join(s.title for s in specs) or "없음"
         raise FileNotFoundError(f"models/에서 '{settings.model}' 모델을 찾지 못했습니다 (있는 모델: {names})")
     model = spec.load()
-    log.info("모델 %s | %s", spec.title, model.info)
-    log.info("암밴드 포트 %s | 확정 조건 %.0f%% 이상 %d회 연속", settings.port, 100 * settings.min_prob, settings.hold)
-    EmgClassifier(model, robot_hand_control.set_action, settings.port, settings.min_prob, settings.hold).run(stop)
+    port = settings.port
+    if port.startswith("replay:"):                   # the folder's name says enough
+        port = "replay:" + Path(port[len("replay:"):].strip()).name
+    log.info("모델 %s", spec.title)
+    log.info("포트 %s · 확정 %.0f%% × %d회", port, 100 * settings.min_prob, settings.hold)
+    return EmgClassifier(model, publish, settings.port, settings.min_prob, settings.hold)
 
 
 def run_cycle_worker(stop):
